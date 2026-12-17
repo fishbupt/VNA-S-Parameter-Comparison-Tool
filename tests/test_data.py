@@ -5,7 +5,16 @@ import pytest
 from openpyxl import load_workbook
 
 from vna_compare.analysis import Options
-from vna_compare.data import AFTER, BEFORE, evaluate, load, ordering, read_s2p, suggest
+from vna_compare.data import (
+    AFTER,
+    BEFORE,
+    calibration_default,
+    evaluate,
+    load,
+    ordering,
+    read_s2p,
+    suggest,
+)
 from vna_compare.demo import generate
 from vna_compare.report import save
 
@@ -43,8 +52,8 @@ def test_demo_and_exports(tmp_path):
     rows, errors = evaluate(data, bases, opt)
     assert len(rows) == 101 and not errors
     r = next(r for r in rows if r.state == AFTER and r.group == "IFBW" and r.name == "5M")
-    assert r.base == "1M"
-    wave = 1 + 0.5 * np.sin(30 * r.diff.f / 67e9)
+    assert r.base == "100k"
+    wave = 3 * (1 + 0.5 * np.sin(30 * r.diff.f / 67e9))
     np.testing.assert_allclose(r.diff.mag[:, 1], 0.01 * wave, atol=1e-9)
     np.testing.assert_allclose(r.diff.angle[:, 1], 0.2 * wave, atol=1e-9)
     path = tmp_path / "stats.csv"
@@ -60,3 +69,25 @@ def test_demo_and_exports(tmp_path):
     assert len(output) == 4 * 21 + 1
     assert output[22][-2] == pytest.approx(r.diff.angle[0, 1])
     book.close()
+
+
+def test_calibration_defaults():
+    expected = {
+        "power": "-5dBm",
+        "Source Attenuator": "0dB",
+        "Receiver Attenuator": "0dB",
+        "IFBW": "100k",
+        "IF BW Shape": "Standard",
+        "IF Attenuator": "30dB",
+        "IF Filter": "Wide",
+        "IF Gain": "Auto",
+        "ADC Filter": "Auto",
+        "扫频点数（插值）": "1001",
+        "Sweep Time": "Auto",
+        "步进扫模拟扫切换": "Auto",
+    }
+    for group, name in expected.items():
+        assert calibration_default(group, ["other", name]) == name
+    assert calibration_default("IFBW", ["1M"]) is None
+    assert calibration_default("IFBW", ["100 kHz"]) == "100 kHz"
+    assert calibration_default("IF Attenuator", ["30 dB"]) == "30 dB"

@@ -37,8 +37,19 @@ from PyQt6.QtWidgets import (
 )
 
 from .analysis import ALIGN, METRICS, PARAMS, RAW, STATS, Options
-from .data import AFTER, BEFORE, BOTH, evaluate, load, number, ordering, states, suggest, worst
-from .plot import Plots, fonts
+from .data import (
+    AFTER,
+    BEFORE,
+    BOTH,
+    calibration_default,
+    evaluate,
+    load,
+    number,
+    ordering,
+    states,
+    worst,
+)
+from .plot import Plots, fonts, number_ticks, numeric_families
 from .report import save
 from .widgets import STYLE, Cell, Table, Task, button, combo, strip
 
@@ -97,6 +108,9 @@ class Window(QMainWindow):
         self.visible_rows = []
         self.custom = {}
         self.build()
+        self.font_choices = numeric_families()
+        family = self.settings.value("numericFamily", self.font_choices[0])
+        self.apply_font(family if family in self.font_choices else self.font_choices[0])
         if self.settings.contains("geometry"):
             self.restoreGeometry(self.settings.value("geometry"))
         self.main.setEnabled(False)
@@ -130,6 +144,7 @@ class Window(QMainWindow):
                 opening,
                 self.refresh_button,
                 self.edit_button,
+                button("数值字体", self.choose_font),
                 self.export_button,
                 self.log_button,
             )
@@ -255,6 +270,26 @@ class Window(QMainWindow):
         self.summary.currentIndexChanged.connect(self.update_tables)
         self.render()
 
+    def choose_font(self):
+        family, ok = QInputDialog.getItem(
+            self,
+            "数值字体",
+            "表格、坐标、Marker 和输入框",
+            self.font_choices,
+            self.font_choices.index(self.plots.numeric_family),
+            False,
+        )
+        if ok:
+            self.settings.setValue("numericFamily", family)
+            self.apply_font(family)
+
+    def apply_font(self, family):
+        self.plots.numeric_family = family
+        self.numeric_font = QFont(family, 10)
+        for widget in (self.low, self.high, self.tol, self.floor, self.base, self.files):
+            widget.setFont(self.numeric_font)
+        self.render()
+
     def toggle_table(self):
         self.stats.setVisible(self.stats.isHidden())
         self.fold.setText("展开统计" if self.stats.isHidden() else "收起统计")
@@ -317,11 +352,13 @@ class Window(QMainWindow):
         self.bases = {}
         for k, records in data.items():
             value = cfg.get("bases", {}).get("/".join(k))
+            if value not in records:
+                value = calibration_default(k[1], records)
             if value in records:
                 self.confirmed.add(k)
                 self.bases[k] = value
             else:
-                self.bases[k] = suggest(k[1], records)
+                self.bases[k] = next(iter(records))
         self.selections = cfg.get("selections", {})
         self.custom = cfg.get("bands", {})
         replace(self.band, [*BANDS, *self.custom], "全频段")
@@ -423,6 +460,17 @@ class Window(QMainWindow):
     def chosen(self):
         return [i.data(256) for i in self.items() if i.checkState() == CHECK]
 
+    def selected_rows(self):
+        """Share per-project choices across the matrix, trends and multi-project export."""
+        mode = self.mode.currentText()
+        active = states(mode)
+        selected = []
+        for row in self.rows:
+            choices = self.selections.get(mode + "/" + row.group)
+            if row.state in active and (choices is None or row.name in choices):
+                selected.append(row)
+        return selected
+
     def changed(self):
         self.selections[self.key()] = self.chosen()
         self.persist()
@@ -480,6 +528,7 @@ class Window(QMainWindow):
                 i, 1, QTableWidgetItem(k[0] + (" · 待确认" if k not in self.confirmed else ""))
             )
             c = combo(records.keys())
+            c.setFont(self.numeric_font)
             c.setCurrentText(self.bases[k])
             controls[k] = c
             grid.setCellWidget(i, 2, c)
@@ -489,6 +538,23 @@ class Window(QMainWindow):
         layout.addWidget(grid)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+
+        def restore_defaults():
+            missing = []
+            for (state, group), control in controls.items():
+                name = calibration_default(group, self.data[state, group])
+                if name is None:
+                    missing.append(f"{state} / {group}")
+                else:
+                    control.setCurrentText(name)
+            if missing:
+                QMessageBox.information(
+                    dialog, "以下项目没有对应的默认文件，保留当前选择", "\n".join(missing)
+                )
+
+        buttons.addButton("恢复默认基准", QDialogButtonBox.ButtonRole.ResetRole).clicked.connect(
+            restore_defaults
         )
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -586,11 +652,7 @@ class Window(QMainWindow):
             self.statusBar().showMessage(self.overview)
         g = self.group.currentText()
         names = self.chosen()
-        self.visible_rows = [
-            r
-            for r in self.rows
-            if r.state in self.current_states() and r.group == g and r.name in names
-        ]
+        self.visible_rows = [r for r in self.selected_rows() if r.group == g]
         opt = self.opt
         band = (
             f"{opt.start / 1e9:g} – {opt.stop / 1e9:g} GHz"
@@ -601,7 +663,8 @@ class Window(QMainWindow):
         if opt.floor is not None:
             note += f" · 相位门限 {opt.floor:g} dB"
         if page == 2:
-            note += " · 全部配置，按项目取各指标绝对值最大的结果，双击追溯"
+            total = sum(r.state in self.current_states() for r in self.rows)
+            note += f" · 已纳入 {len(self.selected_rows())}/{total} 组比较 · 各项目仅统计勾选配置，颜色越深偏差越大"
         else:
             traces = [t for s in self.current_states() for t in self.data.get((s, g), {}).values()]
             note += f" · 原始 {min(t.f[0] for t in traces) / 1e9:g} – {max(t.f[-1] for t in traces) / 1e9:g} GHz"
@@ -656,7 +719,7 @@ class Window(QMainWindow):
                     r.diff.coverage() + f"\n{METRICS[m]} · 最差频率 {r.stats[p][m][6]:.10g} GHz"
                 )
                 self.stats.setItem(i, col, item)
-        self.stats.finish()
+        self.stats.finish(self.numeric_font, (1,))
 
     def highlight(self, i, j):
         r, _ = self.stats.item(i, j).meta
@@ -678,22 +741,29 @@ class Window(QMainWindow):
             self.summary.setCurrentIndex(0)
             self.summary.blockSignals(False)
             idx = 0
-        keys = sorted(
-            (k for k in self.data if k[0] in self.current_states()), key=lambda k: k[::-1]
-        )
+        grouped = {}
+        for row in self.selected_rows():
+            grouped.setdefault((row.state, row.group), []).append(row)
+        keys = sorted(grouped, key=lambda k: k[::-1])
         cols = [(p, m) for m in range(3) for p in range(4)]
         self.matrix.setup(
-            ["项目", "状态", "基准"] + [f"{PARAMS[p]}\n{('dB', '°', '|ΔS|')[m]}" for p, m in cols],
+            ["项目", "状态", "基准", "纳入数"]
+            + [f"{PARAMS[p]}\n{('dB', '°', '|ΔS|')[m]}" for p, m in cols],
             len(keys),
         )
         cells = []
         for i, (s, g) in enumerate(keys):
-            records = [r for r in self.rows if r.state == s and r.group == g]
+            records = grouped[s, g]
             for j, v in enumerate(
-                [g, s, self.bases[s, g] + (" *" if (s, g) not in self.confirmed else "")]
+                [
+                    g,
+                    s,
+                    self.bases[s, g] + (" *" if (s, g) not in self.confirmed else ""),
+                    len(records),
+                ]
             ):
                 self.matrix.setItem(i, j, Cell(v))
-            for j, (p, m) in enumerate(cols, 3):
+            for j, (p, m) in enumerate(cols, 4):
                 r = worst(records, p, m, idx)
                 item = Cell(r.stats[p][m][idx] if r else np.nan, (r, p, m))
                 if r:
@@ -713,7 +783,7 @@ class Window(QMainWindow):
             for item in group:
                 val = abs(item.number) / scale
                 item.setBackground(QColor(255, int(249 - 113 * val), int(233 - 125 * val)))
-        self.matrix.finish()
+        self.matrix.finish(self.numeric_font, (2,))
         self.draw_trend(idx)
 
     def drill(self, i, j):
@@ -721,17 +791,17 @@ class Window(QMainWindow):
         if not item.meta or not item.meta[0]:
             return
         r, p, m = item.meta
-        for box in (self.mode, self.group, self.param, self.layout_mode, self.metric):
+        # Inspect the winning trace without changing checkboxes or calibration mode.
+        for box, value in (
+            (self.group, r.group),
+            (self.param, PARAMS[p]),
+            (self.layout_mode, self.layout_mode.itemText(1)),
+            (self.metric, METRICS[m]),
+        ):
             box.blockSignals(True)
-        self.mode.setCurrentText(r.state)
-        replace(self.group, sorted(g for s, g in self.data if s == r.state), r.group)
-        self.param.setCurrentIndex(p)
-        self.layout_mode.setCurrentIndex(1)
-        self.metric.setCurrentIndex(m)
-        for box in (self.mode, self.group, self.param, self.layout_mode, self.metric):
+            box.setCurrentText(value)
             box.blockSignals(False)
         self.change_group()
-        self.only(r.name)
         self.tabs.setCurrentIndex(1)
         self.plots.highlight(r.state, r.name)
         self.plots.mark(r.stats[p][m][6])
@@ -741,7 +811,7 @@ class Window(QMainWindow):
         fig.clear()
         g = self.group.currentText()
         p = self.param.currentIndex()
-        records = [r for r in self.rows if r.group == g and r.state in self.current_states()]
+        records = self.visible_rows
         names = sorted({r.name for r in records}, key=ordering)
         numeric = all(number(n) is not None for n in names)
         for m, ax in enumerate(fig.subplots(1, 2)):
@@ -765,14 +835,26 @@ class Window(QMainWindow):
                     ax.set_xticks(x, names, rotation=25)
             if ax.lines:
                 ax.legend()
+            else:
+                ax.text(
+                    0.5,
+                    0.5,
+                    "当前项目未纳入任何比较",
+                    ha="center",
+                    va="center",
+                    transform=ax.transAxes,
+                )
+                ax.set_axis_off()
             ax.grid(color="#E7ECF3")
+            number_ticks(ax, self.plots.numeric_family)
         self.trend.draw_idle()
 
     def export(self):
         menu = QMenu(self)
         current = menu.addAction("当前勾选 · 四参数统计")
         detail = menu.addAction("当前勾选 · 逐点幅相差与复数数据")
-        all_stats = menu.addAction("全部项目 · 当前校准状态统计")
+        all_stats = menu.addAction("全部项目 · 仅勾选配置统计")
+        all_stats.setEnabled(bool(self.selected_rows()))
         plot = menu.addAction("当前曲线图片…")
         current.setEnabled(bool(self.visible_rows))
         detail.setEnabled(any(len(r.diff.f) for r in self.visible_rows))
@@ -788,11 +870,7 @@ class Window(QMainWindow):
                 except (OSError, ValueError, RuntimeError) as exc:
                     QMessageBox.warning(self, "图片保存失败", str(exc))
             return
-        rows = (
-            [r for r in self.rows if r.state in self.current_states()]
-            if choice == all_stats
-            else self.visible_rows
-        )
+        rows = self.selected_rows() if choice == all_stats else self.visible_rows
         path, fmt = QFileDialog.getSaveFileName(
             self,
             "导出数据",

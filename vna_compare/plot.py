@@ -52,9 +52,37 @@ def fonts():
     )
 
 
+def numeric_families():
+    """Use families that both Qt and Matplotlib can render."""
+    from PyQt6.QtGui import QFontDatabase
+
+    available = {entry.name for entry in font_manager.fontManager.ttflist}
+    available.intersection_update(QFontDatabase.families())
+    preferred = [
+        "Consolas",
+        "Cascadia Mono",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Courier New",
+        "Menlo",
+        "Noto Sans Mono",
+        "Segoe UI",
+        "Arial",
+        "DejaVu Sans",
+    ]
+    return [name for name in preferred if name in available] or ["DejaVu Sans Mono"]
+
+
+def number_ticks(ax, family):
+    for axis in (ax.xaxis, ax.yaxis):
+        for text in [*axis.get_ticklabels(), axis.get_offset_text()]:
+            text.set_fontfamily([family, "sans-serif"])
+
+
 class Plots(QWidget):
     def __init__(self):
         super().__init__()
+        self.numeric_family = numeric_families()[0]
         self.figure = Figure(figsize=(9, 5), layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -139,6 +167,8 @@ class Plots(QWidget):
             self.scale(ax)
             if title in self.ranges:
                 ax.set_ylim(*self.ranges[title])
+        for ax in self.axes:
+            number_ticks(ax, self.numeric_family)
         self.focus = None
         self.legend()
         self.canvas.draw_idle()
@@ -268,7 +298,8 @@ class Plots(QWidget):
                     transform=ax.transAxes,
                     ha="right",
                     va="top",
-                    fontsize=8,
+                    fontsize=9,
+                    fontfamily=[self.numeric_family, "sans-serif"],
                     zorder=8,
                     bbox={"facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.93},
                 )

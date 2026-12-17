@@ -92,7 +92,12 @@ class Table(QTableWidget):
         self.setColumnCount(len(labels))
         self.setHorizontalHeaderLabels(labels)
 
-    def finish(self):
+    def finish(self, numeric_font, config_columns=()):
+        for i in range(self.rowCount()):
+            for j in range(self.columnCount()):
+                item = self.item(i, j)
+                if item.number is not None or j in config_columns:
+                    item.setFont(numeric_font)
         self.resizeColumnsToContents()
         self.setSortingEnabled(True)
 

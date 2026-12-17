@@ -9,17 +9,18 @@ import numpy as np
 from .analysis import Difference, Trace, compare, statistics
 
 BEFORE, AFTER, BOTH = "校准前", "校准后", "校准前后对比"
-SUGGESTIONS = {
+DEFAULTS = {
     "adc filter": "Auto",
-    "if attenuator": "0dB",
+    "if attenuator": "30dB",
+    "if filter": "Wide",
     "if bw shape": "Standard",
     "if gain": "Auto",
-    "ifbw": "1M",
+    "ifbw": "100k",
     "receiver attenuator": "0dB",
     "source attenuator": "0dB",
     "sweep time": "Auto",
     "power": "-5dBm",
-    "扫频点数（插值）": "201",
+    "扫频点数（插值）": "1001",
     "步进扫模拟扫切换": "Auto",
 }
 
@@ -73,9 +74,31 @@ def load(root):
     return data, errors
 
 
+def calibration_default(group, names):
+    """Return an existing calibration file name, never an arbitrary substitute."""
+    aliases = {
+        "发射功率": "power",
+        "步进扫／模拟扫切换": "步进扫模拟扫切换",
+        "步进扫/模拟扫切换": "步进扫模拟扫切换",
+    }
+    key = aliases.get(group, group).casefold()
+    preferred = DEFAULTS.get(key)
+    if preferred is None:
+        return None
+    exact = next((n for n in names if n.casefold() == preferred.casefold()), None)
+    if exact:
+        return exact
+    # Accept alternate unit spacing, e.g. "30 dB" and "100 kHz".
+    aliases = {preferred.casefold()}
+    if key == "ifbw":
+        aliases.update(("100khz", "100000hz"))
+    if key == "sweep time":
+        aliases.add("auto时间")
+    return next((n for n in names if "".join(n.split()).casefold() in aliases), None)
+
+
 def suggest(group, names):
-    preferred = SUGGESTIONS.get(group.casefold(), "").casefold()
-    return next((n for n in names if n.casefold() == preferred), next(iter(names)))
+    return calibration_default(group, names) or next(iter(names))
 
 
 def states(mode):
