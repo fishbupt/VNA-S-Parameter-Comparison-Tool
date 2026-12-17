@@ -1,0 +1,22 @@
+[project]
+name = "vna-compare"
+version = "0.1.0"
+description = "Offline comparison of two-port VNA configuration sweeps"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "PyQt6>=6.6",
+    "scikit-rf>=1.6",
+    "openpyxl>=3.1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.9"]
+build = ["pyinstaller>=6.12"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

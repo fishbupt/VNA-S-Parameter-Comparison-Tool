@@ -1,0 +1,62 @@
+import csv
+
+import numpy as np
+import pytest
+from openpyxl import load_workbook
+
+from vna_compare.analysis import Options
+from vna_compare.data import AFTER, BEFORE, evaluate, load, ordering, read_s2p, suggest
+from vna_compare.demo import generate
+from vna_compare.report import save
+
+
+@pytest.mark.parametrize(
+    "fmt,text",
+    [
+        ("MA", "1 0 2 90 3 180 4 -90"),
+        ("RI", "1 0 0 2 -3 0 0 -4"),
+        ("DB", "0 0 6.020599913 90 9.542425094 180 12.041199827 -90"),
+    ],
+)
+def test_asymmetric_ports(tmp_path, fmt, text):
+    f = tmp_path / "不同方向.s2p"
+    f.write_text(f"# GHz S {fmt} R 50\n1 {text}\n", encoding="utf-8")
+    t = read_s2p(f)
+    assert t.f[0] == 1e9
+    np.testing.assert_allclose(t.s[0], [1, 2j, -3, -4j], atol=1e-8)
+
+
+def test_demo_and_exports(tmp_path):
+    generate(tmp_path, points=21)
+    with pytest.raises(ValueError):
+        generate(tmp_path)
+    (tmp_path / AFTER / "IFBW" / "bad.s2p").write_text("broken")
+    data, errors = load(tmp_path)
+    assert len(errors) == 1 and "bad.s2p" in errors[0]
+    assert len(data) == 23 and sum(map(len, data.values())) == 124
+    assert "0" in data[BEFORE, "IF Gain"] and "0" not in data[AFTER, "IF Gain"]
+    assert (BEFORE, "扫频点数（插值）") not in data
+    assert sorted(["10M", "1M", "10k", "1k"], key=ordering) == ["1k", "10k", "1M", "10M"]
+    assert sorted(["-5dBm", "0dBm", "-15dBm"], key=ordering) == ["-15dBm", "-5dBm", "0dBm"]
+    bases = {key: suggest(key[1], files) for key, files in data.items()}
+    opt = Options()
+    rows, errors = evaluate(data, bases, opt)
+    assert len(rows) == 101 and not errors
+    r = next(r for r in rows if r.state == AFTER and r.group == "IFBW" and r.name == "5M")
+    assert r.base == "1M"
+    wave = 1 + 0.5 * np.sin(30 * r.diff.f / 67e9)
+    np.testing.assert_allclose(r.diff.mag[:, 1], 0.01 * wave, atol=1e-9)
+    np.testing.assert_allclose(r.diff.angle[:, 1], 0.2 * wave, atol=1e-9)
+    path = tmp_path / "stats.csv"
+    save(path, [r], opt)
+    with path.open(encoding="utf-8-sig") as fp:
+        output = list(csv.DictReader(fp))
+    assert len(output) == 4 and output[1]["参数"] == "S21"
+    assert float(output[1]["幅度差 (dB) RMS"]) == r.stats[1][0][0]
+    path = tmp_path / "values.xlsx"
+    save(path, [r], opt, detail=True)
+    book = load_workbook(path, read_only=True)
+    output = list(book.active.values)
+    assert len(output) == 4 * 21 + 1
+    assert output[22][-2] == pytest.approx(r.diff.angle[0, 1])
+    book.close()
