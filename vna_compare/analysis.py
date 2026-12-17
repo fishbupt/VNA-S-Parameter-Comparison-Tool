@@ -4,8 +4,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .exclusions import NO_EXCLUSIONS, Exclusions, gaps
-
 PARAMS = ("S11", "S21", "S12", "S22")
 ALIGN = ("公共频点", "插值到基准频率", "插值到测试频率")
 METRICS = ("幅度差 (dB)", "相位差 (°)", "|ΔS|", "|ΔS| (dB)", "解缠相位差 (°)")
@@ -100,30 +98,24 @@ class Difference:
     ambiguous: int
     nref: int
     ntest: int
-    exclusions: Exclusions
-    removed: int
-    breaks: np.ndarray
 
     def values(self, p, metric):
         if metric == 3:
             return db(self.vector[:, p])
         if metric == 4:
-            angle = self.angle[:, p]
-            if self.breaks.size:
-                return np.concatenate([unwrap(seg) for seg in np.split(angle, self.breaks)])
-            return unwrap(angle)
+            return unwrap(self.angle[:, p])
         return (self.mag, self.angle, self.vector)[metric][:, p]
 
     def coverage(self):
         error = np.max(abs(self.offset), initial=0)
         return (
-            f"比较 {len(self.f)} 点 · 排除 {self.removed} 点 · 基准/测试 {self.nref}/{self.ntest} · "
+            f"比较 {len(self.f)} 点 · 基准/测试 {self.nref}/{self.ntest} · "
             f"插值 {self.interpolated.sum()} · 歧义 {self.ambiguous} · "
             f"实测配对最大频差 {error:.4g} Hz"
         )
 
 
-def compare(ref, test, opt=Options(), exclusions=NO_EXCLUSIONS):
+def compare(ref, test, opt=Options()):
     if opt.start > opt.stop or opt.tol < 0 or opt.mode not in range(3):
         raise ValueError("请检查频率范围和匹配容差")
     a, b = ref.f, test.f
@@ -136,31 +128,17 @@ def compare(ref, test, opt=Options(), exclusions=NO_EXCLUSIONS):
     if opt.mode == 0:
         i, j, ambiguous = unique_matches(a[ia], b[ib], opt.tol)
         i, j = ia[i], ib[j]
-        # A match must survive on both native grids, even with a small offset.
-        keep = ~(exclusions.mask(a[i]) | exclusions.mask(b[j]))
-        i, j = i[keep], j[keep]
         f, offset = a[i], b[j] - a[i]
         r, t, zr, zt = ref.s[i], test.s[j], ref.z[i], test.z[j]
         interp = np.zeros(len(f), dtype=bool)
     else:
         dest, source = (ref, test) if opt.mode == 1 else (test, ref)
-        overlap = inside(dest.f) & (dest.f >= source.f[0]) & (dest.f <= source.f[-1])
-        candidate = np.flatnonzero(overlap)
-        keep = ~exclusions.mask(dest.f[candidate])
-        # Do not let a rejected sample influence adjacent interpolated values.
-        usable = ~exclusions.mask(source.f)
-        if not usable.any():
-            keep[:] = False
-        elif not usable.all():
-            source = Trace(source.f[usable], source.s[usable], source.z[usable])
-            target = dest.f[candidate]
-            keep &= (target >= source.f[0]) & (target <= source.f[-1])
-        selected = candidate[keep]
-        f = dest.f[selected]
+        keep = inside(dest.f) & (dest.f >= source.f[0]) & (dest.f <= source.f[-1])
+        f = dest.f[keep]
         interp = ~np.isin(f, source.f)
         offset = np.zeros(len(f))
         s, z = interpolate(source, f)
-        r, t, zr, zt = dest.s[selected], s, dest.z[selected], z
+        r, t, zr, zt = dest.s[keep], s, dest.z[keep], z
         if opt.mode == 2:
             r, t, zr, zt = t, r, zt, zr
     if not np.allclose(zr, zt, atol=1e-6, rtol=1e-9):
@@ -174,22 +152,7 @@ def compare(ref, test, opt=Options(), exclusions=NO_EXCLUSIONS):
             mask = mask & (db(r) >= opt.floor) & (db(t) >= opt.floor)
         angle = np.where(mask, phase(t * r.conj()), np.nan)
         vector = np.where(valid, abs(t - r), np.nan)
-    return Difference(
-        f,
-        r,
-        t,
-        mag,
-        angle,
-        vector,
-        interp,
-        offset,
-        ambiguous,
-        len(ia),
-        len(ib),
-        exclusions,
-        int((~keep).sum()),
-        gaps(keep),
-    )
+    return Difference(f, r, t, mag, angle, vector, interp, offset, ambiguous, len(ia), len(ib))
 
 
 def summarize(f, values, circular=False):

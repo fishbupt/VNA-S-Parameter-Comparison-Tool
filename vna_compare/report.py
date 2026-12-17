@@ -19,9 +19,6 @@ SOURCE = [
     "终止 Hz",
     "相位门限 dB",
     "基准已确认",
-    "排除频率 Hz",
-    "排除容差 Hz",
-    "排除比较点数",
 ]
 
 
@@ -53,9 +50,6 @@ def records(rows, opt, detail, confirmed=frozenset()):
                 opt.stop,
                 opt.floor,
                 "是" if (row.state, row.group) in confirmed else "否",
-                ", ".join(map(str, d.exclusions.hz)),
-                d.exclusions.tolerance if d.exclusions.hz else None,
-                d.removed,
             ]
             if detail:
                 for i, f in enumerate(d.f):
