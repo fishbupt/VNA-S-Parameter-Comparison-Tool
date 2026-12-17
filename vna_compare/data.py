@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .analysis import Difference, Trace, compare, statistics
+from .exclusions import Exclusions
 
 BEFORE, AFTER, BOTH = "校准前", "校准后", "校准前后对比"
 DEFAULTS = {
@@ -115,17 +116,20 @@ class Row:
     stats: list
 
 
-def evaluate(data, bases, opt):
+def evaluate(data, bases, opt, exclusions=None):
     rows, errors = [], []
     for (state, group), records in data.items():
         base = bases[state, group]
+        rule = (exclusions or {}).get(group, Exclusions())
         for name, test in records.items():
             if name == base:
                 continue
             try:
-                d = compare(records[base], test, opt)
+                d = compare(records[base], test, opt, rule)
                 if not len(d.f):
-                    errors.append(f"{state}/{group}/{name} · 无可比较频点（歧义 {d.ambiguous}）")
+                    errors.append(
+                        f"{state}/{group}/{name} · 无可比较频点（排除 {d.removed}，歧义 {d.ambiguous}）"
+                    )
                 rows.append(Row(state, group, base, name, d, statistics(d)))
             except ValueError as exc:
                 errors.append(f"{state}/{group}/{name} · {exc}")

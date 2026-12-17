@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QInputDialog, QMenu, QMessageBox, QVBoxLayout, QWidg
 
 from .analysis import METRICS, PARAMS, RAW, raw
 from .data import BEFORE
+from .exclusions import NO_EXCLUSIONS, gaps
 
 COLORS = (
     "#2563EB",
@@ -105,11 +106,27 @@ class Plots(QWidget):
         self.figure.clear()
         self.toolbar.update()
         self.axes, self.lines, self.proxies, self.marks = [], {}, {}, []
+        self.samples = {}
         self.active = None
         self.marker_x = None
+        self.marker_hz = None
         self.canvas.draw_idle()
 
-    def draw(self, data, bases, group, states, names, rows, page, param, layout, raw_mode, metric):
+    def draw(
+        self,
+        data,
+        bases,
+        group,
+        states,
+        names,
+        rows,
+        page,
+        param,
+        layout,
+        raw_mode,
+        metric,
+        exclusions=NO_EXCLUSIONS,
+    ):
         self.clear()
         self.axes = list(self.figure.subplots(2, 2, sharex=True).flat)
         self.labels = {}
@@ -140,11 +157,20 @@ class Plots(QWidget):
                     base = bases[key]
                     for n, trace in data[key].items():
                         if n in names or n == base:
-                            curves.append((state, n, n == base, trace.f, raw(trace.s[:, p], fmt)))
+                            keep = ~exclusions.mask(trace.f)
+                            # Mask before unwrapping so phase does not propagate over gaps.
+                            values = raw(
+                                np.where(keep, trace.s[:, p], complex(np.nan, np.nan)), fmt
+                            )
+                            curves.append(
+                                (state, n, n == base, trace.f[keep], values[keep], gaps(keep))
+                            )
             else:
                 for r in rows:
-                    curves.append((r.state, r.name, False, r.diff.f, r.diff.values(p, fmt)))
-            for state, n, base, f, y in curves:
+                    curves.append(
+                        (r.state, r.name, False, r.diff.f, r.diff.values(p, fmt), r.diff.breaks)
+                    )
+            for state, n, base, f, y, breaks in curves:
                 if len(f) == 0:
                     continue
                 label = (state[-1] + " · " if paired else "") + n + (" (基准)" if base else "")
@@ -152,9 +178,12 @@ class Plots(QWidget):
                 if paired and len(names) == 1 and not base:
                     color = COLORS[int(state != BEFORE)]
                 style = "--" if paired and state != BEFORE else "-"
+                x = f / 1e9
+                y = np.where(np.isfinite(y), y, np.nan)
+                # NaN separates line segments only. Markers use the original retained samples.
                 (line,) = ax.plot(
-                    f / 1e9,
-                    np.where(np.isfinite(y), y, np.nan),
+                    np.insert(x, breaks, np.nan) if len(breaks) else x,
+                    np.insert(y, breaks, np.nan) if len(breaks) else y,
                     color=color,
                     lw=1.8 if base else 1.1,
                     label=label,
@@ -162,6 +191,7 @@ class Plots(QWidget):
                     linestyle="none" if len(f) <= 2 else style,
                 )
                 self.lines[line] = (state, n, base)
+                self.samples[line] = (x, y, f)
             if not self.traces(ax):
                 ax.text(0.5, 0.5, "无可比较数据", transform=ax.transAxes, ha="center")
             self.scale(ax)
@@ -244,27 +274,31 @@ class Plots(QWidget):
                 proxy.set_alpha(1)
         self.canvas.draw_idle()
 
-    def grid(self):
+    def marker_grid(self):
         candidates = [l for l in self.lines if l.get_visible()]
         for l in reversed(candidates):
             if self.lines[l][:2] == self.active:
-                return l.get_xdata()
+                return self.samples[l][0], self.samples[l][2]
         if candidates:
-            return candidates[-1].get_xdata()
-        return np.array([])
+            x, _, hz = self.samples[candidates[-1]]
+            return x, hz
+        return np.array([]), np.array([])
 
     def unmark(self):
         for item in self.marks:
             item.remove()
         self.marks.clear()
         self.marker_x = None
+        self.marker_hz = None
 
     def mark(self, x):
         self.unmark()
-        grid = self.grid()
+        grid, hz = self.marker_grid()
         if not len(grid):
             return
-        self.marker_x = x = grid[np.argmin(abs(grid - x))]
+        index = np.argmin(abs(grid - x))
+        self.marker_x = x = grid[index]
+        self.marker_hz = float(hz[index])
         left, right = self.axes[0].get_xlim()
         if x < left or x > right:
             self.axes[0].set_xlim(x - (right - left) / 2, x + (right - left) / 2)
@@ -276,7 +310,7 @@ class Plots(QWidget):
                     self.active and self.lines[l][:2] != self.active and not self.lines[l][2]
                 ):
                     continue
-                f, y = l.get_data()
+                f, y, _ = self.samples[l]
                 if x < f[0] or x > f[-1]:
                     continue
                 i = np.argmin(abs(f - x))
@@ -316,7 +350,7 @@ class Plots(QWidget):
                 line.set_linewidth(1.8 if base else 1.1)
             self.canvas.draw_idle()
         if event.key in ("left", "right") and self.marker_x is not None:
-            f = self.grid()
+            f, _ = self.marker_grid()
             if len(f):
                 i = np.argmin(abs(f - self.marker_x)) + (1 if event.key == "right" else -1)
                 self.mark(f[np.clip(i, 0, len(f) - 1)])

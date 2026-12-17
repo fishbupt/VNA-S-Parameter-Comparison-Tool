@@ -49,6 +49,7 @@ from .data import (
     states,
     worst,
 )
+from .exclusions import Exclusions
 from .plot import Plots, fonts, number_ticks, numeric_families
 from .report import save
 from .widgets import STYLE, Cell, Table, Task, button, combo, strip
@@ -102,6 +103,7 @@ class Window(QMainWindow):
         self.bases = {}
         self.confirmed = set()
         self.selections = {}
+        self.exclusions = {}
         self.rows = []
         self.opt = Options()
         self.task = None
@@ -184,7 +186,8 @@ class Window(QMainWindow):
                 button("反选", lambda: self.select(None)),
             )
         )
-        panel.addWidget(label("统计频段与匹配"))
+        self.exclude_button = button("排除频点…", self.edit_exclusions)
+        panel.addWidget(strip(label("频段与匹配"), None, self.exclude_button))
         self.band = combo(BANDS.keys())
         panel.addWidget(strip(self.band, button("另存频段", self.add_band)))
         settings = QFormLayout()
@@ -361,6 +364,12 @@ class Window(QMainWindow):
                 self.bases[k] = next(iter(records))
         self.selections = cfg.get("selections", {})
         self.custom = cfg.get("bands", {})
+        self.exclusions = {}
+        for group, stored in cfg.get("exclusions", {}).items():
+            try:
+                self.exclusions[group] = Exclusions(tuple(stored["hz"]), stored["tolerance"])
+            except (TypeError, ValueError, KeyError):
+                self.load_errors.append(f"{group} · 已忽略无效的排除频点设置")
         replace(self.band, [*BANDS, *self.custom], "全频段")
         self.low.setValue(0)
         self.high.setValue(0)
@@ -382,6 +391,10 @@ class Window(QMainWindow):
                         "bases": {"/".join(k): self.bases[k] for k in self.confirmed},
                         "bands": self.custom,
                         "selections": self.selections,
+                        "exclusions": {
+                            g: {"hz": rule.hz, "tolerance": rule.tolerance}
+                            for g, rule in self.exclusions.items()
+                        },
                     },
                     ensure_ascii=False,
                 ),
@@ -570,6 +583,82 @@ class Window(QMainWindow):
             self.change_group()
             self.recalculate()
 
+    def edit_exclusions(self):
+        group = self.group.currentText()
+        rule = self.exclusions.get(group, Exclusions())
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"排除频点 · {group}")
+        dialog.resize(490, 375)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(f"仅用于 {group}，校准前后和四个 S 参数共用。"))
+        layout.addWidget(QLabel("输入频率，默认 GHz。可用逗号、空格或换行分隔。"))
+        editor = QPlainTextEdit()
+        editor.setFont(self.numeric_font)
+        editor.setPlaceholderText("例如  100 MHz,  2.45,  26.5 GHz")
+        editor.setPlainText(rule.text())
+        layout.addWidget(editor)
+        marker = self.plots.marker_hz if self.tabs.currentIndex() != 2 else None
+        add = button(
+            "添加当前 Marker", lambda: editor.appendPlainText(Exclusions((marker,)).text())
+        )
+        add.setEnabled(marker is not None)
+        if marker is not None:
+            add.setText(f"添加 Marker  {marker / 1e9:.12g} GHz")
+        else:
+            add.setToolTip("先在曲线上单击需要排除的实测点")
+        layout.addWidget(strip(add, None, button("清空列表", editor.clear)))
+        tol = spin(0, 1e8, rule.tolerance, 5)
+        tol.setFont(self.numeric_font)
+        tol.setSuffix(" Hz")
+        layout.addWidget(strip(QLabel("排除容差  ±"), tol, None))
+        preview = label("")
+        preview.setWordWrap(True)
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("应用")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        layout.addWidget(buttons)
+        grids = [
+            trace.f for (_, g), files in self.data.items() if g == group for trace in files.values()
+        ]
+        available = np.unique(np.concatenate(grids))
+
+        def show_preview():
+            try:
+                points = Exclusions.parse(editor.toPlainText(), tol.value())
+            except ValueError as exc:
+                preview.setText(str(exc))
+                ok.setEnabled(False)
+                return
+            ok.setEnabled(True)
+            if not points.hz:
+                preview.setText("应用后将恢复本项目的全部频点。")
+                return
+            count = int(points.mask(available).sum())
+            preview.setText(
+                f"已指定 {len(points.hz)} 个频率，在本项目原始网格中命中 {count} 个不同频点。"
+                "实际排除数以各配置的比较结果为准。"
+            )
+
+        editor.textChanged.connect(show_preview)
+        tol.valueChanged.connect(show_preview)
+        show_preview()
+        if dialog.exec() and ok.isEnabled():
+            updated = Exclusions.parse(editor.toPlainText(), tol.value())
+            if updated == rule:
+                return
+            if updated.hz:
+                self.exclusions[group] = updated
+            else:
+                self.exclusions.pop(group, None)
+            self.persist()
+            self.recalculate()
+
     def dirty(self):
         self.tol.setEnabled(self.align.currentIndex() == 0)
         self.export_button.setEnabled(False)
@@ -607,8 +696,9 @@ class Window(QMainWindow):
         self.matrix.setRowCount(0)
         self.plots.clear()
         data, bases = self.data, dict(self.bases)
+        exclusions = self.exclusions.copy()
         self.start(
-            lambda: evaluate(data, bases, opt),
+            lambda: evaluate(data, bases, opt, exclusions),
             lambda result: self.computed(opt, *result),
             "正在计算所有测试项目的幅相差与统计量…",
         )
@@ -651,6 +741,9 @@ class Window(QMainWindow):
         if self.stack.isEnabled() and hasattr(self, "overview"):
             self.statusBar().showMessage(self.overview)
         g = self.group.currentText()
+        rule = self.exclusions.get(g, Exclusions())
+        self.exclude_button.setText(f"排除频点（{len(rule.hz)}）" if rule.hz else "排除频点…")
+        self.exclude_button.setToolTip(rule.text() or "从 Marker 添加或批量输入频率")
         names = self.chosen()
         self.visible_rows = [r for r in self.selected_rows() if r.group == g]
         opt = self.opt
@@ -660,6 +753,8 @@ class Window(QMainWindow):
             else ("全频段" if opt.start == 0 else f"≥ {opt.start / 1e9:g} GHz")
         )
         note = f"{ALIGN[opt.mode]} · {band}"
+        if rule.hz:
+            note += f" · {g} 排除列表 {len(rule.hz)} 个频率"
         if opt.floor is not None:
             note += f" · 相位门限 {opt.floor:g} dB"
         if page == 2:
@@ -687,6 +782,7 @@ class Window(QMainWindow):
                 self.layout_mode.currentIndex(),
                 self.raw.currentIndex(),
                 self.metric.currentIndex(),
+                rule,
             )
         self.caption.setText(note)
         self.update_tables()
@@ -704,16 +800,20 @@ class Window(QMainWindow):
             for j in (range(8) if idx == 6 else dict.fromkeys((idx, 1, 6, 7)))
             for m in range(3)
         ]
-        labels = ["状态", PARAMS[p] + " 配置", "比较点", "插值点"] + [
-            f"{METRICS[m]}\n{STATS[j]}" for m, j in columns
-        ]
+        counts = ["状态", PARAMS[p] + " 配置", "比较点", "插值点"]
+        if self.group.currentText() in self.exclusions:
+            counts.append("排除点")
+        labels = counts + [f"{METRICS[m]}\n{STATS[j]}" for m, j in columns]
         self.stats.setup(labels, len(self.visible_rows))
         for i, r in enumerate(self.visible_rows):
-            for j, x in enumerate([r.state, r.name, len(r.diff.f), int(r.diff.interpolated.sum())]):
+            info = [r.state, r.name, len(r.diff.f), int(r.diff.interpolated.sum())]
+            if r.diff.exclusions.hz:
+                info.append(r.diff.removed)
+            for j, x in enumerate(info):
                 item = Cell(x, (r, None))
                 item.setToolTip(r.diff.coverage())
                 self.stats.setItem(i, j, item)
-            for col, (m, j) in enumerate(columns, 4):
+            for col, (m, j) in enumerate(columns, len(counts)):
                 item = Cell(r.stats[p][m][j], (r, m))
                 item.setToolTip(
                     r.diff.coverage() + f"\n{METRICS[m]} · 最差频率 {r.stats[p][m][6]:.10g} GHz"
@@ -756,13 +856,16 @@ class Window(QMainWindow):
             records = grouped[s, g]
             for j, v in enumerate(
                 [
-                    g,
+                    g + ("  •" if g in self.exclusions else ""),
                     s,
                     self.bases[s, g] + (" *" if (s, g) not in self.confirmed else ""),
                     len(records),
                 ]
             ):
-                self.matrix.setItem(i, j, Cell(v))
+                cell = Cell(v)
+                if g in self.exclusions:
+                    cell.setToolTip("已设置排除频点\n" + self.exclusions[g].text())
+                self.matrix.setItem(i, j, cell)
             for j, (p, m) in enumerate(cols, 4):
                 r = worst(records, p, m, idx)
                 item = Cell(r.stats[p][m][idx] if r else np.nan, (r, p, m))

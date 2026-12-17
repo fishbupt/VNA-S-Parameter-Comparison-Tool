@@ -140,3 +140,69 @@ def test_workbench(tmp_path, monkeypatch):
         sleep(0.01)
     assert w2.bases[AFTER, "扫频点数（插值）"] == "1001"
     w2.close()
+
+
+def test_exclusion_dialog_and_marker(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QPlainTextEdit, QPushButton
+
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "tmp.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr("vna_compare.window.QSettings", lambda *args: settings)
+    root = tmp_path / "demo"
+    generate(root, points=51)
+    w = Window()
+
+    def wait():
+        deadline = monotonic() + 30
+        while w.task is not None:
+            app.processEvents()
+            assert monotonic() < deadline
+            sleep(0.01)
+        app.processEvents()
+
+    w.open_path(root)
+    wait()
+    w.group.setCurrentText("IFBW")
+    w.plots.mark(33.505)
+
+    def add():
+        dialog = app.activeModalWidget()
+        editor = dialog.findChild(QPlainTextEdit)
+        editor.setPlainText("10 MHz, 67 GHz")
+        for btn in dialog.findChildren(QPushButton):
+            if btn.text().startswith("添加 Marker"):
+                btn.click()
+        apply = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+        if apply.isEnabled():
+            apply.click()
+        else:
+            dialog.reject()
+
+    QTimer.singleShot(0, add)
+    w.exclude_button.click()
+    wait()
+    assert len(w.exclusions["IFBW"].hz) == 3
+    assert all(r.diff.removed == 3 and len(r.diff.f) == 48 for r in w.visible_rows)
+    assert w.stats.item(0, 4).text() == "3"
+    assert all(33.505 not in line.get_xdata() for line in w.plots.lines)
+    w.plots.mark(33.505)
+    assert w.plots.marker_x != 33.505
+    w.mode.setCurrentText(BOTH)
+    assert all(len(r.diff.f) == 48 for r in w.visible_rows)
+    w.group.setCurrentText("IF Gain")
+    assert all(len(r.diff.f) == 51 for r in w.visible_rows)
+    w.open_path(root)
+    wait()
+    w.group.setCurrentText("IFBW")
+    assert len(w.visible_rows[0].diff.f) == 48
+
+    def clear():
+        dialog = app.activeModalWidget()
+        dialog.findChild(QPlainTextEdit).clear()
+        dialog.accept()
+
+    QTimer.singleShot(0, clear)
+    w.exclude_button.click()
+    wait()
+    assert not w.exclusions and len(w.visible_rows[0].diff.f) == 51
+    w.close()
