@@ -17,6 +17,8 @@ SOURCE = [
     "容差 Hz",
     "起始 Hz",
     "终止 Hz",
+    "基准幅度门限 dB",
+    "基准过滤点数",
     "相位门限 dB",
     "基准已确认",
 ]
@@ -48,11 +50,15 @@ def records(rows, opt, detail, confirmed=frozenset()):
                 opt.tol,
                 opt.start,
                 opt.stop,
+                opt.reference_floor,
+                len(d.f) - d.count(p),
                 opt.floor,
                 "是" if (row.state, row.group) in confirmed else "否",
             ]
             if detail:
                 for i, f in enumerate(d.f):
+                    if not d.included[i, p]:
+                        continue
                     r, t = d.ref[i, p], d.test[i, p]
                     yield prefix + [
                         f,
@@ -72,10 +78,10 @@ def records(rows, opt, detail, confirmed=frozenset()):
                     + [
                         d.nref,
                         d.ntest,
-                        len(d.f),
-                        int(d.interpolated.sum()),
+                        d.count(p),
+                        d.interpolation_count(p),
                         d.ambiguous,
-                        max(abs(d.offset), default=0),
+                        d.max_offset(p),
                     ]
                     + [x for metric in row.stats[p] for x in metric]
                 )

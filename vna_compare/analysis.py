@@ -32,7 +32,8 @@ class Options:
     tol: float = 0.01  # Hz
     start: float = 0
     stop: float = np.inf
-    floor: float | None = None
+    floor: float | None = None  # optional two-sided phase-only threshold
+    reference_floor: float | None = None  # dB, per S parameter
 
 
 def db(x):
@@ -98,6 +99,16 @@ class Difference:
     ambiguous: int
     nref: int
     ntest: int
+    included: np.ndarray  # (points, 4), reference gate on the aligned comparison grid
+
+    def count(self, p):
+        return int(self.included[:, p].sum())
+
+    def interpolation_count(self, p):
+        return int((self.interpolated & self.included[:, p]).sum())
+
+    def max_offset(self, p):
+        return np.max(abs(self.offset[self.included[:, p]]), initial=0)
 
     def values(self, p, metric):
         if metric == 3:
@@ -106,12 +117,12 @@ class Difference:
             return unwrap(self.angle[:, p])
         return (self.mag, self.angle, self.vector)[metric][:, p]
 
-    def coverage(self):
-        error = np.max(abs(self.offset), initial=0)
+    def coverage(self, p):
+        count = self.count(p)
         return (
-            f"比较 {len(self.f)} 点 · 基准/测试 {self.nref}/{self.ntest} · "
-            f"插值 {self.interpolated.sum()} · 歧义 {self.ambiguous} · "
-            f"实测配对最大频差 {error:.4g} Hz"
+            f"{PARAMS[p]} 比较 {count}/{len(self.f)} 点 · 基准过滤 {len(self.f) - count} 点 · "
+            f"基准/测试 {self.nref}/{self.ntest} · 插值 {self.interpolation_count(p)} · "
+            f"歧义 {self.ambiguous} · 实测配对最大频差 {self.max_offset(p):.4g} Hz"
         )
 
 
@@ -144,15 +155,24 @@ def compare(ref, test, opt=Options()):
     if not np.allclose(zr, zt, atol=1e-6, rtol=1e-9):
         raise ValueError("参考阻抗不一致，请先统一阻抗")
     with np.errstate(invalid="ignore", over="ignore"):
-        valid = np.isfinite(r) & np.isfinite(t)
+        ref_db, test_db = db(r), db(t)
+        included = np.ones(r.shape, dtype=bool)
+        if opt.reference_floor is not None:
+            if not np.isfinite(opt.reference_floor):
+                raise ValueError("基准幅度门限必须是有限值")
+            # Use the aligned reference only. Do not discard large drops in the test trace.
+            included = np.isfinite(ref_db) & (ref_db >= opt.reference_floor)
+        valid = included & np.isfinite(r) & np.isfinite(t)
         nonzero = valid & (r != 0) & (t != 0)
-        mag = np.where(nonzero, db(t) - db(r), np.nan)
+        mag = np.where(nonzero, test_db - ref_db, np.nan)
         mask = nonzero
         if opt.floor is not None:
-            mask = mask & (db(r) >= opt.floor) & (db(t) >= opt.floor)
+            mask = mask & (ref_db >= opt.floor) & (test_db >= opt.floor)
         angle = np.where(mask, phase(t * r.conj()), np.nan)
         vector = np.where(valid, abs(t - r), np.nan)
-    return Difference(f, r, t, mag, angle, vector, interp, offset, ambiguous, len(ia), len(ib))
+    return Difference(
+        f, r, t, mag, angle, vector, interp, offset, ambiguous, len(ia), len(ib), included
+    )
 
 
 def summarize(f, values, circular=False):

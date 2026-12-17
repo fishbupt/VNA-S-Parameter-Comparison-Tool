@@ -91,3 +91,35 @@ def test_calibration_defaults():
     assert calibration_default("IFBW", ["1M"]) is None
     assert calibration_default("IFBW", ["100 kHz"]) == "100 kHz"
     assert calibration_default("IF Attenuator", ["30 dB"]) == "30 dB"
+
+
+def test_reference_gate_export_and_global_stats(tmp_path):
+    from vna_compare.analysis import Trace
+    from vna_compare.data import worst
+
+    f = np.array([1e9, 2e9])
+    z = np.full((2, 2), 50.0)
+    ref = Trace(f, np.array([[0.001, 1, 1, 0], [1, 1, 1, 0]], complex), z)
+    a = Trace(f, np.ones((2, 4), complex), z)
+    b = Trace(f, np.array([[0.001, 1, 1, 1], [0.1, 1, 1, 1]], complex), z)
+    key = AFTER, "IFBW"
+    opt = Options(reference_floor=-40)
+    rows, errors = evaluate({key: {"ref": ref, "a": a, "b": b}}, {key: "ref"}, opt)
+    assert not errors
+    assert worst(rows, 0, 0, 1).name == "b"
+    assert worst(rows, 3, 0, 1) is None
+    save(tmp_path / "summary.csv", rows, opt)
+    with (tmp_path / "summary.csv").open(encoding="utf-8-sig") as fp:
+        table = list(csv.DictReader(fp))
+    assert [r["比较点"] for r in table[:4]] == ["1", "2", "2", "0"]
+    assert table[0]["基准过滤点数"] == "1" and table[3]["幅度差 (dB) RMS"] == ""
+    save(tmp_path / "detail.xlsx", rows, opt, detail=True)
+    book = load_workbook(tmp_path / "detail.xlsx", read_only=True)
+    values = book.active.values
+    headers = next(values)
+    output = [dict(zip(headers, v)) for v in values]
+    assert len(output) == 10
+    assert all(r["基准幅度门限 dB"] == -40 for r in output)
+    assert all(r["频率 Hz"] == 2e9 for r in output if r["参数"] == "S11")
+    assert not any(r["参数"] == "S22" for r in output)
+    book.close()

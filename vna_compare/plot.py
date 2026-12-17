@@ -105,17 +105,34 @@ class Plots(QWidget):
         self.figure.clear()
         self.toolbar.update()
         self.axes, self.lines, self.proxies, self.marks = [], {}, {}, []
+        self.grids = {}
         self.active = None
         self.marker_x = None
         self.canvas.draw_idle()
 
-    def draw(self, data, bases, group, states, names, rows, page, param, layout, raw_mode, metric):
+    def draw(
+        self,
+        data,
+        bases,
+        group,
+        states,
+        names,
+        rows,
+        page,
+        param,
+        layout,
+        raw_mode,
+        metric,
+        reference_floor=None,
+    ):
         self.clear()
         self.axes = list(self.figure.subplots(2, 2, sharex=True).flat)
         self.labels = {}
         self.zero = set()
         paired = len(states) == 2
         single = page == 1 and layout == 0
+        self.default_axis = self.axes[2 if single else param]
+        self.marker_axis = self.default_axis
         palette = {n: COLORS[i % len(COLORS)] for i, n in enumerate(names)}
         for i, ax in enumerate(self.axes):
             p = param if single else i
@@ -140,31 +157,65 @@ class Plots(QWidget):
                     base = bases[key]
                     for n, trace in data[key].items():
                         if n in names or n == base:
-                            curves.append((state, n, n == base, trace.f, raw(trace.s[:, p], fmt)))
+                            curves.append(
+                                (state, n, n == base, trace.f, raw(trace.s[:, p], fmt), None)
+                            )
             else:
                 for r in rows:
-                    curves.append((r.state, r.name, False, r.diff.f, r.diff.values(p, fmt)))
-            for state, n, base, f, y in curves:
-                if len(f) == 0:
+                    curves.append(
+                        (
+                            r.state,
+                            r.name,
+                            False,
+                            r.diff.f,
+                            r.diff.values(p, fmt),
+                            r.diff.included[:, p],
+                        )
+                    )
+            for state, n, base, f, y, included in curves:
+                if not len(f) or (included is not None and not included.any()):
                     continue
                 label = (state[-1] + " · " if paired else "") + n + (" (基准)" if base else "")
                 color = "#24344A" if base else palette.get(n, COLORS[0])
                 if paired and len(names) == 1 and not base:
                     color = COLORS[int(state != BEFORE)]
                 style = "--" if paired and state != BEFORE else "-"
+                finite = np.isfinite(y)
+                count = int(finite.sum())
+                # Show isolated survivors of the reference gate even on dense sweeps.
+                isolated = finite & ~np.r_[False, finite[:-1]] & ~np.r_[finite[1:], False]
+                marks = None if count < 15 else np.flatnonzero(isolated).tolist()
                 (line,) = ax.plot(
                     f / 1e9,
                     np.where(np.isfinite(y), y, np.nan),
                     color=color,
                     lw=1.8 if base else 1.1,
                     label=label,
-                    marker="o" if len(f) < 15 else None,
-                    linestyle="none" if len(f) <= 2 else style,
+                    marker="o" if count < 15 or marks else None,
+                    markevery=marks,
+                    linestyle="none" if count <= 2 else style,
                 )
                 self.lines[line] = (state, n, base)
+                self.grids[line] = (
+                    line.get_xdata() if included is None else line.get_xdata()[included]
+                )
             if not self.traces(ax):
                 ax.text(0.5, 0.5, "无可比较数据", transform=ax.transAxes, ha="center")
             self.scale(ax)
+            if original and fmt == 0 and reference_floor is not None:
+                bottom, top = ax.get_ylim()
+                if bottom < reference_floor < top:
+                    ax.axhline(reference_floor, color="#92400E", lw=1, ls="--")
+                    ax.text(
+                        0.99,
+                        reference_floor,
+                        f"基准门限 {reference_floor:g} dB",
+                        transform=ax.get_yaxis_transform(),
+                        ha="right",
+                        va="bottom",
+                        fontsize=8,
+                        color="#92400E",
+                    )
             if title in self.ranges:
                 ax.set_ylim(*self.ranges[title])
         for ax in self.axes:
@@ -232,6 +283,7 @@ class Plots(QWidget):
     def highlight(self, state, name):
         self.unmark()
         self.active = state, name
+        self.marker_axis = self.default_axis
         for line, (s, n, base) in self.lines.items():
             hit = (s, n) == self.active
             line.set_alpha(1 if hit or base else 0.15)
@@ -245,12 +297,12 @@ class Plots(QWidget):
         self.canvas.draw_idle()
 
     def grid(self):
-        candidates = [l for l in self.lines if l.get_visible()]
+        candidates = [l for l in self.traces(self.marker_axis) if l.get_visible()]
         for l in reversed(candidates):
             if self.lines[l][:2] == self.active:
-                return l.get_xdata()
+                return self.grids[l]
         if candidates:
-            return candidates[-1].get_xdata()
+            return self.grids[candidates[-1]]
         return np.array([])
 
     def unmark(self):
@@ -343,6 +395,7 @@ class Plots(QWidget):
                 )
             self.canvas.draw_idle()
         elif e.button == 1 and e.xdata is not None:
+            self.marker_axis = ax
             self.mark(e.xdata)
         elif e.button == 3:
             menu = QMenu(self)

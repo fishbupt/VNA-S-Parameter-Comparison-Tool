@@ -35,10 +35,12 @@ def test_workbench(tmp_path, monkeypatch):
     w.open_path(root)
     wait()
     assert len(w.rows) == 101
+    assert w.opt.reference_floor == -40 and w.opt.floor is None
+    assert not hasattr(w, "exclude_button")
     w.group.setCurrentText("IFBW")
     w.only("10M")
     assert w.stats.rowCount() == 1
-    w.jump(0, 4)
+    w.jump(0, 5)
     assert w.plots.marker_x == w.visible_rows[0].stats[1][0][6]
     w.plots.key(SimpleNamespace(key="left"))
     w.plots.key(SimpleNamespace(key="escape"))
@@ -50,6 +52,27 @@ def test_workbench(tmp_path, monkeypatch):
     assert sum(a.get_visible() for a in w.plots.axes) == 1
     w.plots.press(press)
     assert all(a.get_visible() for a in w.plots.axes)
+    w.param.setCurrentIndex(0)
+    retained = w.visible_rows[0].diff.count(0)
+    assert 0 < retained < 51 and len(w.plots.grid()) == retained
+    assert w.stats.item(0, 3).text() == str(51 - retained)
+    w.plots.mark(30)
+    assert abs(w.plots.marker_x - 30) > 2
+    # Only the reference S11 falls below -10 dB here. S21 remains available.
+    w.ref_floor.setValue(-10)
+    assert not w.export_button.isEnabled()
+    w.recalculate()
+    wait()
+    w.param.setCurrentIndex(0)
+    assert w.stats.item(0, 2).text() == "0" and w.stats.item(0, 3).text() == "51"
+    assert not w.plots.traces(w.plots.axes[2])
+    assert w.plots.traces(w.plots.axes[0])
+    w.param.setCurrentIndex(1)
+    assert w.stats.item(0, 2).text() == "51"
+    w.ref_threshold.setChecked(False)
+    w.recalculate()
+    wait()
+    assert w.opt.reference_floor is None and w.visible_rows[0].diff.count(0) == 51
     w.mode.setCurrentText(BOTH)
     assert len(w.visible_rows) == 14
     w.group.setCurrentText("IF Gain")

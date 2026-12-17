@@ -193,7 +193,16 @@ class Window(QMainWindow):
         self.high.setSpecialValueText("自动")
         self.align = combo(ALIGN)
         self.tol = spin(0, 1e8, 0.01, 5)
+        self.ref_threshold = QCheckBox("基准幅度")
+        self.ref_threshold.setChecked(True)
+        self.ref_floor = spin(-600, 200, -40, 1)
+        self.ref_floor.setSuffix(" dB")
+        self.ref_threshold.toggled.connect(self.ref_floor.setEnabled)
+        hint = "各 S 参数独立判断。基准幅度低于门限时，幅度差、相位差和矢量差都不参与比较。"
+        self.ref_threshold.setToolTip(hint)
+        self.ref_floor.setToolTip(hint)
         self.threshold = QCheckBox("相位门限")
+        self.threshold.setToolTip("额外限制相位差。基准或测试幅度低于此门限时，仅排除相位差。")
         self.floor = spin(-600, 200, -60, 1)
         self.floor.setSuffix(" dB")
         self.floor.setEnabled(False)
@@ -202,14 +211,16 @@ class Window(QMainWindow):
         settings.addRow("终止 GHz", self.high)
         settings.addRow("频率对齐", self.align)
         settings.addRow("容差 Hz", self.tol)
+        settings.addRow(self.ref_threshold, self.ref_floor)
         settings.addRow(self.threshold, self.floor)
         panel.addLayout(settings)
         self.apply = button("应用分析设置", self.recalculate)
         self.apply.setObjectName("primary")
         panel.addWidget(self.apply)
-        for w in (self.low, self.high, self.tol, self.floor):
+        for w in (self.low, self.high, self.tol, self.ref_floor, self.floor):
             w.valueChanged.connect(self.dirty)
         self.align.currentIndexChanged.connect(self.dirty)
+        self.ref_threshold.toggled.connect(self.dirty)
         self.threshold.toggled.connect(self.dirty)
         self.band.activated.connect(self.set_band)
         self.mode.currentIndexChanged.connect(self.change_mode)
@@ -286,7 +297,15 @@ class Window(QMainWindow):
     def apply_font(self, family):
         self.plots.numeric_family = family
         self.numeric_font = QFont(family, 10)
-        for widget in (self.low, self.high, self.tol, self.floor, self.base, self.files):
+        for widget in (
+            self.low,
+            self.high,
+            self.tol,
+            self.ref_floor,
+            self.floor,
+            self.base,
+            self.files,
+        ):
             widget.setFont(self.numeric_font)
         self.render()
 
@@ -596,7 +615,8 @@ class Window(QMainWindow):
             self.tol.value(),
             self.low.value() * 1e9,
             self.high.value() * 1e9 or np.inf,
-            self.floor.value() if self.threshold.isChecked() else None,
+            floor=self.floor.value() if self.threshold.isChecked() else None,
+            reference_floor=self.ref_floor.value() if self.ref_threshold.isChecked() else None,
         )
         if opt.start > opt.stop:
             QMessageBox.warning(self, "频段无效", "终止频率不能低于起始频率。")
@@ -660,6 +680,8 @@ class Window(QMainWindow):
             else ("全频段" if opt.start == 0 else f"≥ {opt.start / 1e9:g} GHz")
         )
         note = f"{ALIGN[opt.mode]} · {band}"
+        if opt.reference_floor is not None:
+            note += f" · 基准 ≥ {opt.reference_floor:g} dB"
         if opt.floor is not None:
             note += f" · 相位门限 {opt.floor:g} dB"
         if page == 2:
@@ -669,8 +691,9 @@ class Window(QMainWindow):
             traces = [t for s in self.current_states() for t in self.data.get((s, g), {}).values()]
             note += f" · 原始 {min(t.f[0] for t in traces) / 1e9:g} – {max(t.f[-1] for t in traces) / 1e9:g} GHz"
             if self.visible_rows:
-                sizes = [len(r.diff.f) for r in self.visible_rows]
-                note += f" · 比较点 {min(sizes)}" + (
+                p = self.param.currentIndex()
+                sizes = [r.diff.count(p) for r in self.visible_rows]
+                note += f" · {PARAMS[p]} 比较点 {min(sizes)}" + (
                     f" – {max(sizes)}" if min(sizes) != max(sizes) else ""
                 )
                 if min(sizes) <= 2:
@@ -687,6 +710,7 @@ class Window(QMainWindow):
                 self.layout_mode.currentIndex(),
                 self.raw.currentIndex(),
                 self.metric.currentIndex(),
+                opt.reference_floor,
             )
         self.caption.setText(note)
         self.update_tables()
@@ -704,19 +728,27 @@ class Window(QMainWindow):
             for j in (range(8) if idx == 6 else dict.fromkeys((idx, 1, 6, 7)))
             for m in range(3)
         ]
-        labels = ["状态", PARAMS[p] + " 配置", "比较点", "插值点"] + [
+        labels = ["状态", PARAMS[p] + " 配置", "比较点", "基准过滤", "插值点"] + [
             f"{METRICS[m]}\n{STATS[j]}" for m, j in columns
         ]
         self.stats.setup(labels, len(self.visible_rows))
         for i, r in enumerate(self.visible_rows):
-            for j, x in enumerate([r.state, r.name, len(r.diff.f), int(r.diff.interpolated.sum())]):
+            for j, x in enumerate(
+                [
+                    r.state,
+                    r.name,
+                    r.diff.count(p),
+                    len(r.diff.f) - r.diff.count(p),
+                    r.diff.interpolation_count(p),
+                ]
+            ):
                 item = Cell(x, (r, None))
-                item.setToolTip(r.diff.coverage())
+                item.setToolTip(r.diff.coverage(p))
                 self.stats.setItem(i, j, item)
-            for col, (m, j) in enumerate(columns, 4):
+            for col, (m, j) in enumerate(columns, 5):
                 item = Cell(r.stats[p][m][j], (r, m))
                 item.setToolTip(
-                    r.diff.coverage() + f"\n{METRICS[m]} · 最差频率 {r.stats[p][m][6]:.10g} GHz"
+                    r.diff.coverage(p) + f"\n{METRICS[m]} · 最差频率 {r.stats[p][m][6]:.10g} GHz"
                 )
                 self.stats.setItem(i, col, item)
         self.stats.finish(self.numeric_font, (1,))
@@ -724,7 +756,8 @@ class Window(QMainWindow):
     def highlight(self, i, j):
         r, _ = self.stats.item(i, j).meta
         self.plots.highlight(r.state, r.name)
-        self.statusBar().showMessage(f"{r.state} · {r.name} − {r.base}    {r.diff.coverage()}")
+        p = self.param.currentIndex()
+        self.statusBar().showMessage(f"{r.state} · {r.name} − {r.base}    {r.diff.coverage(p)}")
 
     def jump(self, i, j):
         r, m = self.stats.item(i, j).meta
@@ -769,13 +802,15 @@ class Window(QMainWindow):
                 if r:
                     tip = (
                         f"{s} · {g} · {r.name} − {r.base}\n{STATS[idx]} · {METRICS[m]}\n"
-                        f"最大偏差频率 {r.stats[p][m][6]:.10g} GHz\n{r.diff.coverage()}"
+                        f"最大偏差频率 {r.stats[p][m][6]:.10g} GHz\n{r.diff.coverage(p)}"
                     )
-                    if len(r.diff.f) <= 2:
+                    if r.stats[p][m][-1] <= 2:
                         tip += "\n频点过少，不能代表整个频段"
                         item.setText(item.text() + " ⚠")
                     item.setToolTip(tip)
                     cells.append((item, m))
+                else:
+                    item.setToolTip(f"{PARAMS[p]} 无有效结果，请检查基准幅度、频率范围和门限。")
                 self.matrix.setItem(i, j, item)
         for m in range(3):
             group = [item for item, k in cells if k == m]
@@ -857,7 +892,7 @@ class Window(QMainWindow):
         all_stats.setEnabled(bool(self.selected_rows()))
         plot = menu.addAction("当前曲线图片…")
         current.setEnabled(bool(self.visible_rows))
-        detail.setEnabled(any(len(r.diff.f) for r in self.visible_rows))
+        detail.setEnabled(any(r.diff.included.any() for r in self.visible_rows))
         choice = menu.exec(self.export_button.mapToGlobal(self.export_button.rect().bottomLeft()))
         if not choice:
             return

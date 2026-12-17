@@ -45,6 +45,8 @@ def generate(root, points=1001):
                     - x[:, None] * [4, 1, 2, 5]
                     + ripple[:, None] * [0.03, 0.01, 0.02, 0.04]
                 )
+                # Deep S11 null for exercising the reference magnitude gate.
+                mag[:, 0] -= 38 * np.exp(-(((x - 0.45) / 0.075) ** 2))
                 delay = np.array([0.08, 0.22, 0.19, 0.10])
                 angle = -360 * f[:, None] * 1e-9 * delay + ripple[:, None] * [0.4, 0.2, 0.3, 0.5]
                 table = np.column_stack([f, np.stack([mag, angle], axis=2).reshape(len(f), 8)])
